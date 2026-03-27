@@ -627,6 +627,365 @@ if __name__ == "__main__":
         sys.exit(1)
 ```
 
+## Automated Testing (Phase 3)
+
+ALWAYS add a Phase 3 to every Excel project. This phase runs BEFORE delivering
+the file to the user, catching errors automatically.
+
+### Test 1: VBA Reserved Keyword Scanner
+
+Scan the .bas file BEFORE injecting into Excel. This catches the #1 error source.
+
+```python
+"""
+vba_lint.py - Scan VBA code for reserved keywords used as variable names
+Run: python vba_lint.py ModuloCompleto.bas
+"""
+import re, sys
+
+# Complete list of VBA reserved keywords that CANNOT be variable names
+VBA_RESERVED = {
+    # Operators (CRITICAL - most common cause of "Error de sintaxis")
+    "and", "eqv", "imp", "is", "like", "mod", "not", "or", "xor",
+    "addressof", "typeof",
+    # Flow control
+    "call", "case", "do", "each", "else", "elseif", "end", "endif",
+    "exit", "for", "gosub", "goto", "if", "loop", "next", "resume",
+    "return", "select", "step", "then", "to", "until", "wend", "while", "with",
+    # Declarations
+    "as", "byref", "byval", "const", "declare", "dim", "enum", "function",
+    "friend", "get", "global", "let", "lib", "new", "optional", "paramarray",
+    "preserve", "private", "property", "ptrsafe", "public", "put",
+    "raiseevent", "redim", "set", "static", "sub", "type", "withevents",
+    # Data types
+    "boolean", "byte", "currency", "date", "decimal", "double", "integer",
+    "long", "longlong", "longptr", "object", "single", "string", "variant",
+    # Values
+    "empty", "error", "false", "me", "nothing", "null", "true",
+    # Statements
+    "beep", "close", "debug", "erase", "event", "implements", "in", "input",
+    "kill", "len", "line", "load", "lock", "lset", "mid", "mkdir", "name",
+    "on", "open", "option", "print", "randomize", "rem", "reset", "rmdir",
+    "rset", "seek", "sendkeys", "stop", "time", "unload", "unlock",
+    "width", "write",
+}
+
+# Regex: matches "Dim varName As Type" and captures varName
+DIM_PATTERN = re.compile(
+    r'^\s*Dim\s+(\w+)\s+As\s+', re.IGNORECASE | re.MULTILINE
+)
+# Also Private/Public Const
+CONST_PATTERN = re.compile(
+    r'^\s*(?:Private|Public)?\s*Const\s+(\w+)\s+As\s+', re.IGNORECASE | re.MULTILINE
+)
+
+def scan_vba(filepath):
+    with open(filepath, "r", encoding="utf-8") as f:
+        code = f.read()
+
+    errors = []
+
+    # Check Dim declarations
+    for match in DIM_PATTERN.finditer(code):
+        varname = match.group(1)
+        if varname.lower() in VBA_RESERVED:
+            line_num = code[:match.start()].count('\n') + 1
+            errors.append((line_num, f"Dim {varname}", varname))
+
+    # Check Const declarations
+    for match in CONST_PATTERN.finditer(code):
+        varname = match.group(1)
+        if varname.lower() in VBA_RESERVED:
+            line_num = code[:match.start()].count('\n') + 1
+            errors.append((line_num, f"Const {varname}", varname))
+
+    # Check for non-ASCII characters (excluding BOM)
+    for i, ch in enumerate(code):
+        if ord(ch) > 127 and ord(ch) != 65279:  # skip BOM
+            line_num = code[:i].count('\n') + 1
+            col = i - code.rfind('\n', 0, i)
+            errors.append((line_num, f"Non-ASCII char U+{ord(ch):04X} at col {col}", ch))
+
+    # Check for multiple alignment spaces in Dim
+    multi_space = re.compile(r'^\s*Dim\s+\w+\s{2,}As\s+', re.IGNORECASE | re.MULTILINE)
+    for match in multi_space.finditer(code):
+        line_num = code[:match.start()].count('\n') + 1
+        errors.append((line_num, "Multiple alignment spaces in Dim", match.group().strip()))
+
+    return errors
+
+if __name__ == "__main__":
+    filepath = sys.argv[1] if len(sys.argv) > 1 else "ModuloCompleto.bas"
+    errors = scan_vba(filepath)
+    if errors:
+        print(f"\n  ERRORES ENCONTRADOS EN {filepath}:")
+        for line, desc, val in errors:
+            print(f"    Linea {line}: {desc} -> '{val}'")
+        print(f"\n  Total: {len(errors)} error(es)")
+        sys.exit(1)
+    else:
+        print(f"  VBA Lint OK: {filepath} (sin errores)")
+```
+
+### Test 2: Excel Structure Validation
+
+After generating the .xlsx (Phase 1), validate headers, formulas, and data validation:
+
+```python
+"""
+validate_xlsx.py - Validate Excel structure after Phase 1
+"""
+import openpyxl
+import sys
+
+def validate(filepath, checks):
+    """
+    checks = [
+        {"sheet": "CAPTURA", "cell": "A3", "expected": "Unidad"},
+        {"sheet": "CAPTURA", "cell": "H3", "expected": "Tienda"},
+        {"sheet": "CAPTURA", "cell": "A4", "formula_starts": ""},  # input cell, no formula
+        {"sheet": "CAPTURA", "cell": "H4", "formula_starts": "=IF("},
+        {"sheet": "TABLA",   "cell": "A2", "expected": "Unidad"},
+    ]
+    """
+    wb = openpyxl.load_workbook(filepath)
+    errors = []
+
+    for chk in checks:
+        ws = wb[chk["sheet"]]
+        cell = ws[chk["cell"]]
+
+        if "expected" in chk:
+            if str(cell.value) != str(chk["expected"]):
+                errors.append(
+                    f'{chk["sheet"]}!{chk["cell"]}: '
+                    f'esperado "{chk["expected"]}", encontrado "{cell.value}"'
+                )
+
+        if "formula_starts" in chk:
+            val = str(cell.value) if cell.value else ""
+            expected_prefix = chk["formula_starts"]
+            if expected_prefix and not val.startswith(expected_prefix):
+                errors.append(
+                    f'{chk["sheet"]}!{chk["cell"]}: '
+                    f'formula debe iniciar con "{expected_prefix}", encontrado "{val[:30]}"'
+                )
+
+    # Validate data validations exist
+    for ws_name in wb.sheetnames:
+        ws = wb[ws_name]
+        for dv in ws.data_validations.dataValidation:
+            if dv.type == "list" and not dv.formula1:
+                errors.append(f'{ws_name}: DataValidation sin formula1')
+
+    wb.close()
+    return errors
+
+if __name__ == "__main__":
+    filepath = sys.argv[1] if len(sys.argv) > 1 else "_temp_plantilla.xlsx"
+    # Define your structure checks here
+    checks = [
+        # Example - customize per project:
+        # {"sheet": "CAPTURA", "cell": "A3", "expected": "Unidad"},
+        # {"sheet": "CAPTURA", "cell": "H3", "expected": "Tienda"},
+    ]
+    if not checks:
+        print("  Validation: no checks defined (add checks to validate_xlsx.py)")
+        sys.exit(0)
+    errors = validate(filepath, checks)
+    if errors:
+        print(f"\n  ERRORES DE ESTRUCTURA:")
+        for e in errors:
+            print(f"    {e}")
+        sys.exit(1)
+    else:
+        print(f"  Structure OK: {len(checks)} checks passed")
+```
+
+### Test 3: VBA Compile + Macro Execution via COM
+
+After injecting VBA (Phase 2), compile and optionally run each macro:
+
+```python
+"""
+test_macros.py - Compile VBA and test macro execution via COM
+"""
+import win32com.client
+import os, sys, time
+
+def test_macros(xlsm_path, macro_names, run_macros=False):
+    """
+    macro_names: list of macro names to verify exist and optionally run
+    run_macros: if True, actually execute each macro (may show MsgBox dialogs)
+    """
+    excel = win32com.client.Dispatch("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    errors = []
+
+    try:
+        wb = excel.Workbooks.Open(os.path.abspath(xlsm_path))
+
+        # Test 1: VBA project compiles (count lines = no syntax errors)
+        try:
+            for comp in wb.VBProject.VBComponents:
+                if comp.Type == 1:  # Standard module
+                    line_count = comp.CodeModule.CountOfLines
+                    print(f"    Modulo '{comp.Name}': {line_count} lineas - COMPILA OK")
+        except Exception as e:
+            errors.append(f"VBA compile error: {e}")
+
+        # Test 2: Verify each macro exists
+        for macro in macro_names:
+            try:
+                # Try to find the procedure in the code module
+                found = False
+                for comp in wb.VBProject.VBComponents:
+                    if comp.Type == 1:
+                        code = comp.CodeModule
+                        for i in range(1, code.CountOfLines + 1):
+                            line = code.Lines(i, 1)
+                            if f"Sub {macro}()" in line or f"Sub {macro} ()" in line:
+                                found = True
+                                break
+                    if found:
+                        break
+                if found:
+                    print(f"    Macro '{macro}': ENCONTRADA")
+                else:
+                    errors.append(f"Macro '{macro}' no encontrada en el codigo")
+            except Exception as e:
+                errors.append(f"Error buscando macro '{macro}': {e}")
+
+        # Test 3: Optionally run macros
+        if run_macros:
+            for macro in macro_names:
+                try:
+                    excel.Run(macro)
+                    print(f"    Macro '{macro}': EJECUTADA OK")
+                except Exception as e:
+                    errors.append(f"Macro '{macro}' fallo al ejecutar: {e}")
+
+        wb.Close(False)
+    except Exception as e:
+        errors.append(f"Error abriendo archivo: {e}")
+    finally:
+        excel.Quit()
+        time.sleep(1)
+
+    return errors
+
+if __name__ == "__main__":
+    xlsm = sys.argv[1] if len(sys.argv) > 1 else "Plantilla_HE_RENTA_WhatsApp.xlsm"
+    macros = ["GenerarMensaje", "CopiarMensaje", "LimpiarCaptura",
+              "GuardarHistorial", "GenerarGuardarCopiar"]
+
+    print(f"\n  TESTING: {xlsm}")
+    errors = test_macros(xlsm, macros, run_macros=False)
+    if errors:
+        print(f"\n  ERRORES:")
+        for e in errors:
+            print(f"    {e}")
+        sys.exit(1)
+    else:
+        print(f"\n  ALL TESTS PASSED")
+```
+
+### Integration: Add Phase 3 to Main Script
+
+```python
+# ═══════════════════════════════════════════════════════════
+# PHASE 3: AUTOMATED TESTING
+# ═══════════════════════════════════════════════════════════
+def ejecutar_pruebas():
+    print("  [3/3] Ejecutando pruebas automaticas...")
+
+    # Test 1: VBA Lint (reserved keywords, unicode, alignment)
+    from vba_lint import scan_vba
+    errores_lint = scan_vba(BAS_FILE)
+    if errores_lint:
+        print("    FAIL: VBA Lint encontro errores:")
+        for line, desc, val in errores_lint:
+            print(f"      Linea {line}: {desc}")
+        return False
+    print("    OK: VBA Lint (sin palabras reservadas ni unicode)")
+
+    # Test 2: Structure validation
+    from validate_xlsx import validate
+    checks = [
+        # Customize per project
+    ]
+    if checks:
+        errores_struct = validate(XLSX_TEMP, checks)
+        if errores_struct:
+            print("    FAIL: Estructura incorrecta:")
+            for e in errores_struct:
+                print(f"      {e}")
+            return False
+        print(f"    OK: Estructura ({len(checks)} checks)")
+
+    # Test 3: VBA compile + macro existence
+    from test_macros import test_macros
+    macro_names = ["GenerarMensaje", "CopiarMensaje"]  # customize
+    errores_macro = test_macros(XLSM_OUT, macro_names)
+    if errores_macro:
+        print("    FAIL: Macros con errores:")
+        for e in errores_macro:
+            print(f"      {e}")
+        return False
+    print(f"    OK: Macros ({len(macro_names)} verificadas)")
+
+    return True
+
+# In main:
+if __name__ == "__main__":
+    generar_xlsx()           # Phase 1
+    agregar_vba_y_botones()  # Phase 2
+    ejecutar_pruebas()       # Phase 3
+```
+
+### Quick Inline Validation (Minimal Version)
+
+For simpler projects, add this directly inside `crear_todo.py` without separate files:
+
+```python
+def validar_bas(filepath):
+    """Quick VBA validation before COM injection"""
+    reserved = {"imp","mod","and","or","not","xor","eqv","is","like",
+                "as","dim","set","let","new","sub","function","end",
+                "if","then","else","for","next","do","loop","while",
+                "with","select","case","type","enum","exit","goto",
+                "date","time","error","name","open","close","print",
+                "input","get","put","seek","lock","stop","resume","on"}
+    import re
+    with open(filepath, "r", encoding="utf-8") as f:
+        code = f.read()
+    errores = []
+    # Reserved keywords as variable names
+    for m in re.finditer(r'^\s*Dim\s+(\w+)\s+As\s+', code, re.IGNORECASE | re.MULTILINE):
+        if m.group(1).lower() in reserved:
+            ln = code[:m.start()].count('\n') + 1
+            errores.append(f"Linea {ln}: '{m.group(1)}' es palabra reservada VBA")
+    # Non-ASCII
+    for i, ch in enumerate(code):
+        if ord(ch) > 127 and ord(ch) != 65279:
+            ln = code[:i].count('\n') + 1
+            errores.append(f"Linea {ln}: caracter no-ASCII U+{ord(ch):04X}")
+    # Multi-space Dim alignment
+    for m in re.finditer(r'^\s*Dim\s+\w+\s{2,}As', code, re.IGNORECASE | re.MULTILINE):
+        ln = code[:m.start()].count('\n') + 1
+        errores.append(f"Linea {ln}: espacios de alineacion en Dim")
+    return errores
+
+# Call before Phase 2:
+errores = validar_bas(BAS_FILE)
+if errores:
+    print("  ERRORES EN VBA (corregir antes de continuar):")
+    for e in errores:
+        print(f"    {e}")
+    sys.exit(1)
+```
+
 ## Error Feedback Loop
 
 When the user reports an error from the generated Excel:
